@@ -51,6 +51,7 @@ sql/feed/30_access.sql        Access feed (12 columns)
 sql/feed/31_account.sql       Account feed (18 columns)
 scripts/collect_all.sh        the whole run; call this from cron
 scripts/ad_lookup.sh          looks logins up in one AD profile
+scripts/sftp_push.sh          optional: uploads the published files to an SFTP server (SSH key)
 scripts/lib.sh                shared helpers
 docs/design.md                design, decisions and limitations
 docs/field_mapping.md         SailPoint column specs and where each value comes from
@@ -160,6 +161,7 @@ vi config/central.env
 | `OUTPUT_DIR` | the folder SailPoint picks the files up from (ask the SailPoint team) |
 | `LDAPTLS_CACERT` | uncomment if the AD lines use `ldaps://` or `ldaptls=1` with certificates from an internal CA |
 | `MAIL_TO` | team address for alerts on failed runs; empty = no email |
+| `SFTP_*` | only if the files are delivered by SFTP: see [step 11](#11-send-the-files-to-an-sftp-server-optional) |
 
 No passwords go in this file, and it is in `.gitignore`.
 
@@ -256,6 +258,50 @@ Email (`MAIL_TO`) only reports runs that fail, not runs that never started. Have
 when `status.json` is older than about 26 hours:
 `find /var/lib/edb-sailpoint-feeds/status.json -mmin +1560` prints the file name if it is too old.
 
+### 11. Send the files to an SFTP server (optional)
+
+If SailPoint collects the files from an SFTP server instead of reading `OUTPUT_DIR`,
+`scripts/sftp_push.sh` copies the published files there with an SSH key (no password is used or
+stored). Run it after `collect_all.sh`; it never touches the local files.
+
+1. Ask the SFTP server's owner for the host, user, target folder, and to install your public key.
+   Create the key as `sailfeed`, outside the repository:
+
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/sailpoint_sftp_key -N "" -C "edb-sailpoint-feeds"
+   chmod 600 ~/.ssh/sailpoint_sftp_key      # send ~/.ssh/sailpoint_sftp_key.pub to the server's owner
+   ```
+
+2. Fill in the `SFTP_*` lines in `config/central.env`:
+
+   | Setting | What to put |
+   |---|---|
+   | `SFTP_HOST` / `SFTP_PORT` | the server and its SSH port (default 22) |
+   | `SFTP_USER` | the account the SFTP server gave you |
+   | `SFTP_KEY` | full path of the private key from step 1 |
+   | `SFTP_REMOTE_DIR` | target folder on the server; created if missing |
+   | `SFTP_LOCAL_DIR` | folder with the files to send; empty = `OUTPUT_DIR` |
+   | `SFTP_PATTERN` | which files to send; default `*.csv` |
+   | `SFTP_HOST_KEY_CHECK` | `accept-new` trusts the server on first connect; `yes` needs it in `~/.ssh/known_hosts` first |
+
+3. Check, then send:
+
+   ```bash
+   scripts/sftp_push.sh -n                      # dry run: lists the files, connects to nothing
+   scripts/sftp_push.sh; echo "exit code: $?"   # 0 = sent, 2 = failed
+   scripts/sftp_push.sh -d /some/dir -p '*.csv' # directory and pattern can be given as parameters
+   ```
+
+4. Chain it in cron so it only runs after a successful feed (`&&`):
+
+   ```
+   30 1 * * * /opt/edb-sailpoint-feeds/scripts/collect_all.sh >> /var/log/sailpoint_feeds.log 2>&1 && /opt/edb-sailpoint-feeds/scripts/sftp_push.sh >> /var/log/sailpoint_feeds.log 2>&1
+   ```
+
+Each file is sent as `NAME.part` and renamed to `NAME` when complete, so the receiver never sees
+a half-written file. The feed files list every account and its privileges: use an SFTP account
+that only SailPoint can read.
+
 ## Source codes
 
 Each cluster's code in `sources.conf` becomes its ID prefix (`PRD1:app_read`).
@@ -322,6 +368,8 @@ Central server:
 | `another run is still active` | a previous run is still going or hung: `ps -fu sailfeed` |
 | `could not write to ...` | disk full or permissions on `OUTPUT_DIR`: `df -h`, `ls -ld` |
 | `psql: command not found` (cron log) | add EDB's `psql` folder to the crontab `PATH` |
+| `SSH key not readable` / `SFTP_HOST is not set` (sftp_push) | check the `SFTP_*` lines in `central.env` and the key's path and owner (`chmod 600`) |
+| `SFTP upload failed` (sftp_push) | read the sftp output above it: `Permission denied (publickey)` = server lacks the public key; timeout = firewall; `.part` files left on the server are safe to delete |
 
 **Never comment out a failing cluster in `sources.conf` to let the others through.** SailPoint
 would treat all of its accounts as deleted, and as new again the next day. When a cluster is
